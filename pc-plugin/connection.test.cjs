@@ -11,7 +11,7 @@ const { once } = require('node:events');
 const os = require('node:os');
 const {execFileSync} = require('node:child_process');
 
-function bridge() {
+function bridge(env = {}) {
   const file = path.join(__dirname, 'bridge/dsh-phone-proxy.cjs');
   const full = fs.readFileSync(file, 'utf8').replace(/\r\n/g,'\n');
   const boundary='\nhttp\n  .createServer';
@@ -20,7 +20,7 @@ function bridge() {
   const context = vm.createContext({
     require: require('node:module').createRequire(file), console, Buffer, setTimeout, clearTimeout,
     setInterval, clearInterval, URL, __dirname: path.dirname(file),
-    process: { env: {}, argv: [], on() {} },
+    process: { env, argv: [], on() {} },
   });
   vm.runInContext(source, context);
   return context;
@@ -200,7 +200,7 @@ test('WebSocket reset closes the other end without crashing the bridge', { timeo
 });
 
 test('mobile fetch retries reads only and respects cancellation', async () => {
-  const roots = ['../dsh-phone-app/res/raw', '../phone-app/res/raw'];
+  const roots = ['../dsh-phone-app/res/raw', '../phone-app/res/raw', '../DSHgo-main/phone-app/res/raw'];
   const sourcePath = roots.map(p => path.resolve(__dirname, p, 'mobile_ui.js'))
     .find(p => fs.existsSync(p));
   const source = fs.readFileSync(sourcePath, 'utf8');
@@ -246,4 +246,64 @@ test('reinstall replaces plugin files without nesting directories', {
     fs.readFileSync(path.join(__dirname, 'lib/index.js'), 'utf8'));
   assert.equal(fs.existsSync(path.join(destination, 'lib/lib')), false);
   assert.equal(fs.existsSync(path.join(destination, 'bridge/bridge')), false);
+});
+
+test('direct gate only exposes the bridge after a valid pairing token', async t => {
+  const token = 'direct-test-token-0123456789abcdefghijklmnopqrstuvwxyz';
+  const b = bridge({ DSH_PHONE_DIRECT_TOKEN: token });
+  const proxy = await listen(t, http.createServer((req, res) => b.handleDirectRequest(req, res)));
+
+  const withoutCookie = await request(t, proxy, { path: '/__site/secret.html' });
+  assert.equal(withoutCookie.statusCode, 401);
+  assert.match((await body(withoutCookie)).toString(), /需要 DSHgo 配对地址/);
+
+  const wrongToken = await request(t, proxy, { path: '/?dsh_direct=wrong' });
+  assert.equal(wrongToken.statusCode, 401);
+
+  const pair = await request(t, proxy, { path: '/workbench?x=1&dsh_direct=' + encodeURIComponent(token) });
+  assert.equal(pair.statusCode, 303);
+  assert.equal(pair.headers.location, '/workbench?x=1');
+  assert.equal(pair.headers['referrer-policy'], 'no-referrer');
+  assert.equal(pair.headers['set-cookie'][0],
+    'dshgo_direct=' + token + '; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax');
+
+  const cookie = pair.headers['set-cookie'][0].split(';')[0];
+  const transport = await request(t, proxy, { path: '/__dsh/transport.js', headers: { cookie } });
+  assert.equal(transport.statusCode, 200);
+  assert.match((await body(transport)).toString(), /__dshBootstrapVersion/);
+
+  const noCookie = await request(t, proxy, { path: '/__dsh/transport.js' });
+  assert.equal(noCookie.statusCode, 401);
+});
+
+test('direct WebSocket gate requires cookie and same-origin', async () => {
+  const token = 'direct-test-token-0123456789abcdefghijklmnopqrstuvwxyz';
+  const b = bridge({ DSH_PHONE_DIRECT_TOKEN: token });
+  const fakeSocket = () => ({ ended: '', end(value) { this.ended = value; } });
+  const host = '192.168.1.10:8125';
+
+  let socket = fakeSocket();
+  b.handleDirectUpgrade({ url: '/api/remote.mux', method: 'GET', headers: { host } }, socket, Buffer.alloc(0));
+  assert.match(socket.ended, /^HTTP\/1\.1 401/);
+
+  socket = fakeSocket();
+  b.handleDirectUpgrade({
+    url: '/api/remote.mux', method: 'GET',
+    headers: { host, cookie: 'dshgo_direct=' + token, origin: 'http://evil.example' },
+  }, socket, Buffer.alloc(0));
+  assert.match(socket.ended, /^HTTP\/1\.1 401/);
+
+  socket = fakeSocket();
+  b.handleDirectUpgrade({
+    url: '/api/remote.mux', method: 'GET',
+    headers: { host, cookie: 'dshgo_direct=' + token, origin: 'http://' + host },
+  }, socket, Buffer.alloc(0));
+  assert.match(socket.ended, /^HTTP\/1\.1 503/);
+});
+
+test('an invalid configured direct token cannot open the gate', async t => {
+  const b = bridge({ DSH_PHONE_DIRECT_TOKEN: 'short' });
+  const proxy = await listen(t, http.createServer((req, res) => b.handleDirectRequest(req, res)));
+  const res = await request(t, proxy, { path: '/?dsh_direct=short' });
+  assert.equal(res.statusCode, 401);
 });

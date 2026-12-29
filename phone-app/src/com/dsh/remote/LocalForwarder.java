@@ -25,12 +25,28 @@ public final class LocalForwarder {
     private static Thread thread;
     private static volatile boolean running;
     private static String currentHost;
+    private static int currentPort;
+    private static boolean currentTls;
+    private static String currentToken = "";
     private static final java.util.Set<Socket> sockets = new java.util.HashSet<>();
 
-    /** targetHost: the tailnet hostname of the PC (e.g. the discovered endpoint host). */
+    /** Tailscale compatibility: TLS/SNI on 443 with no direct-mode cookie. */
     public static synchronized void start(final String targetHost) {
-        if (targetHost == null || targetHost.isEmpty()) return;
-        if (running && targetHost.equals(currentHost)) return;
+        start(targetHost, 443, true, "");
+    }
+
+    /**
+     * @param targetHost PC host (tailnet DNS name, LAN IP or LAN hostname)
+     * @param targetPort 443 for Tailscale Serve, or the bridge's direct port
+     * @param tls        true for Tailscale Serve; false for campus/LAN HTTP
+     * @param directToken pairing token required by the direct gate (may be empty)
+     */
+    public static synchronized void start(final String targetHost, final int targetPort,
+                                          final boolean tls, final String directToken) {
+        if (targetHost == null || targetHost.isEmpty() || targetPort <= 0 || targetPort > 65535) return;
+        final String token = directToken == null ? "" : directToken;
+        if (running && targetHost.equals(currentHost) && targetPort == currentPort
+            && tls == currentTls && token.equals(currentToken)) return;
         stop();
         final ServerSocket listener;
         try {
@@ -41,11 +57,15 @@ public final class LocalForwarder {
         }
         server = listener;
         currentHost = targetHost;
+        currentPort = targetPort;
+        currentTls = tls;
+        currentToken = token;
         running = true;
         thread = new Thread(new Runnable() {
             @Override public void run() {
                 try {
-                    Log.i(TAG, "listening 127.0.0.1:" + LOCAL_PORT + " -> " + targetHost + ":" + LOCAL_PORT);
+                    Log.i(TAG, "listening 127.0.0.1:" + LOCAL_PORT + " -> " + targetHost + ":" + targetPort
+                        + (tls ? " (tls)" : ""));
                     while (!listener.isClosed()) {
                         final Socket client = listener.accept();
                         synchronized (LocalForwarder.class) {
@@ -54,7 +74,7 @@ public final class LocalForwarder {
                         }
                         new Thread(new Runnable() {
                             @Override public void run() {
-                                pipe(client, targetHost);
+                                pipe(client, targetHost, targetPort, tls, token);
                             }
                         }).start();
                     }
@@ -79,44 +99,52 @@ public final class LocalForwarder {
         } catch (Exception ignored) {}
         server = null;
         currentHost = null;
+        currentPort = 0;
+        currentTls = false;
+        currentToken = "";
         for (Socket socket : sockets) closeQuietly(socket);
         sockets.clear();
     }
 
-    private static void pipe(Socket client, String targetHost) {
+    private static void pipe(Socket client, String targetHost, int targetPort, boolean tls, String directToken) {
         Socket upstream = null;
         try {
             client.setTcpNoDelay(true);
             client.setKeepAlive(true);
             client.setSoTimeout(15000);
-            InetAddress ip = InetAddress.getByName(targetHost); // resolves via MagicDNS in the tunnel
-            // Connect through Tailscale Serve on 443 (TLS+SNI): it bypasses the
-            // PC's firewall (which blocks raw listeners) and needs no open ports.
-            javax.net.ssl.SSLSocketFactory f = (javax.net.ssl.SSLSocketFactory) javax.net.ssl.SSLSocketFactory.getDefault();
+            InetAddress ip = InetAddress.getByName(targetHost);
+            // Tailscale mode connects through Serve on 443 (TLS+SNI). Direct
+            // mode connects to the bridge's token-gated LAN port over plain
+            // HTTP, because the campus network already reaches that port.
             Socket transport = new Socket();
             upstream = transport;
             synchronized (LocalForwarder.class) {
                 if (!sockets.contains(client)) { closeQuietly(transport); return; }
                 sockets.add(transport);
             }
-            transport.connect(new java.net.InetSocketAddress(ip, 443), 20000);
-            // Preserve the DNS peer identity even when connecting to a resolved
-            // tailnet IP: both SNI and HTTPS endpoint verification need it.
-            javax.net.ssl.SSLSocket ssl = (javax.net.ssl.SSLSocket) f.createSocket(transport, targetHost, 443, true);
-            upstream = ssl;
-            synchronized (LocalForwarder.class) {
-                sockets.remove(transport);
-                if (!sockets.contains(client)) { closeQuietly(ssl); return; }
-                sockets.add(ssl);
+            transport.connect(new java.net.InetSocketAddress(ip, targetPort), 20000);
+            if (tls) {
+                javax.net.ssl.SSLSocketFactory f = (javax.net.ssl.SSLSocketFactory) javax.net.ssl.SSLSocketFactory.getDefault();
+                // Preserve the DNS peer identity even when connecting to a resolved
+                // tailnet IP: both SNI and HTTPS endpoint verification need it.
+                javax.net.ssl.SSLSocket ssl = (javax.net.ssl.SSLSocket) f.createSocket(transport, targetHost, targetPort, true);
+                upstream = ssl;
+                synchronized (LocalForwarder.class) {
+                    sockets.remove(transport);
+                    if (!sockets.contains(client)) { closeQuietly(ssl); return; }
+                    sockets.add(ssl);
+                }
+                javax.net.ssl.SSLParameters sp = new javax.net.ssl.SSLParameters();
+                sp.setEndpointIdentificationAlgorithm("HTTPS");
+                sp.setServerNames(java.util.Collections.singletonList(new javax.net.ssl.SNIHostName(targetHost)));
+                ssl.setSSLParameters(sp);
+                ssl.setSoTimeout(15000);
+                ssl.setTcpNoDelay(true);
+                ssl.setKeepAlive(true);
+                ssl.startHandshake();
+            } else {
+                transport.setSoTimeout(15000);
             }
-            javax.net.ssl.SSLParameters sp = new javax.net.ssl.SSLParameters();
-            sp.setEndpointIdentificationAlgorithm("HTTPS");
-            sp.setServerNames(java.util.Collections.singletonList(new javax.net.ssl.SNIHostName(targetHost)));
-            ssl.setSSLParameters(sp);
-            ssl.setSoTimeout(15000);
-            ssl.setTcpNoDelay(true);
-            ssl.setKeepAlive(true);
-            ssl.startHandshake();
             upstream.setTcpNoDelay(true);
             // The local service validates the handshake's Origin/Host (it only
             // trusts loopback), so rewrite those headers to 127.0.0.1 before
@@ -135,6 +163,9 @@ public final class LocalForwarder {
             if (!head.endsWith("\r\n\r\n")) throw new java.io.IOException("incomplete request headers");
             head = head.replaceAll("(?im)^Origin: .*$", "Origin: http://127.0.0.1:" + LOCAL_PORT);
             head = head.replaceAll("(?im)^Host: .*$", "Host: 127.0.0.1:" + LOCAL_PORT);
+            if (directToken != null && !directToken.isEmpty()) {
+                head = withDirectCookie(head, directToken);
+            }
             // route through the bridge's /__insp endpoint (it reaches the PC's
             // loopback-only inspector): prefix the request path
             head = head.replaceFirst("^(GET|POST|PUT|HEAD) /", "$1 /__insp/");
@@ -148,6 +179,28 @@ public final class LocalForwarder {
         } catch (Exception e) {
             closePair(client, upstream);
         }
+    }
+
+    /** The bridge's direct listener requires its pairing cookie for /__insp too. */
+    private static String withDirectCookie(String head, String token) {
+        final String marker = "\r\n\r\n";
+        if (!head.endsWith(marker)) return head;
+        String block = head.substring(0, head.length() - marker.length());
+        String cookie = "dshgo_direct=" + token;
+        String[] lines = block.split("\r\n", -1);
+        StringBuilder out = new StringBuilder();
+        boolean added = false;
+        for (String line : lines) {
+            if (!added && line.regionMatches(true, 0, "Cookie:", 0, 7)) {
+                out.append(line).append("; ").append(cookie).append("\r\n");
+                added = true;
+            } else {
+                out.append(line).append("\r\n");
+            }
+        }
+        if (!added) out.append("Cookie: ").append(cookie).append("\r\n");
+        out.append("\r\n");
+        return out.toString();
     }
 
     private static void pump(final InputStream in, final OutputStream out,

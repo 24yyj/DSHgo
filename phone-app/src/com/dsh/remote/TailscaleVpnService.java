@@ -48,8 +48,25 @@ public class TailscaleVpnService extends VpnService implements libtailscale.IPNS
             caps!=null&&caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED),dns);
         if((change&(NetworkChangePolicy.INITIAL|NetworkChangePolicy.PATH))!=0)
             setUnderlyingNetworks(preferred==null?null:new android.net.Network[]{preferred});
-        if((change&(NetworkChangePolicy.INITIAL|NetworkChangePolicy.PATH|NetworkChangePolicy.DNS))!=0)
-            libtailscale.Libtailscale.onDNSConfigChanged(lp==null?"":lp.getInterfaceName());
+        if((change&(NetworkChangePolicy.INITIAL|NetworkChangePolicy.PATH|NetworkChangePolicy.DNS))!=0){
+            String ifName=lp==null||lp.getInterfaceName()==null?"":lp.getInterfaceName();
+            long handle=preferred==null?0:preferred.getNetworkHandle();
+            String gateway="";
+            StringBuilder dnsConfig=new StringBuilder();
+            if(lp!=null){
+                if(lp.getRoutes()!=null)for(android.net.RouteInfo route:lp.getRoutes()){
+                    if(route.isDefaultRoute()&&route.getGateway()!=null){gateway=route.getGateway().getHostAddress();break;}
+                }
+                for(java.net.InetAddress address:lp.getDnsServers()){
+                    if(dnsConfig.length()>0)dnsConfig.append(' ');
+                    dnsConfig.append(address.getHostAddress());
+                }
+                if(lp.getDomains()!=null)dnsConfig.append('\n').append(lp.getDomains());
+            }
+            // Newer libtailscale replaced onDNSConfigChanged with a single
+            // callback carrying the interface, network handle, gateway and DNS.
+            libtailscale.Libtailscale.onAndroidNetworkChanged(ifName,handle,gateway,dnsConfig.toString());
+        }
         if(change!=0)Diagnostics.event(this,15,change,0);
     }
 

@@ -16,6 +16,7 @@ const net = require('net');
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
+const crypto = require('crypto');
 const { pipeline, Transform } = require('stream');
 const { execFile } = require('child_process');
 
@@ -26,6 +27,16 @@ process.on('unhandledRejection', (e) => console.error('unhandled:', e && e.messa
 const LISTEN_PORT = Number(process.env.DSH_PHONE_PORT) || 8124;
 const CLI_PORT = Number(process.env.DSH_PHONE_CLI_PORT) || 8090; // local `dsh web` instance - performs token exchange
 const AUTHORITY = '127.0.0.1:4505'; // stable identity the app trusts (loopback)
+// Optional campus/LAN direct listener. Unlike the loopback and tailnet
+// listeners, this one can be reached by other devices on the network, so every
+// request (including WebSocket upgrades and /__site, /__local) must first pass
+// the pairing-token gate below. Empty port/token keeps it disabled.
+const DIRECT_PORT = Number(process.env.DSH_PHONE_DIRECT_PORT) || 0;
+const DIRECT_BIND = String(process.env.DSH_PHONE_DIRECT_BIND || '0.0.0.0');
+const DIRECT_TOKEN_RAW = String(process.env.DSH_PHONE_DIRECT_TOKEN || '');
+const DIRECT_TOKEN = /^[A-Za-z0-9._~-]{16,}$/.test(DIRECT_TOKEN_RAW) ? DIRECT_TOKEN_RAW : '';
+const DIRECT_COOKIE = 'dshgo_direct';
+const DIRECT_COOKIE_ATTRS = '; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax';
 const DISCOVER = path.join(__dirname, 'find-app-port.ps1');
 const CLI_LOG = process.env.DSH_PHONE_CLI_LOG || require('path').join(require('os').homedir(), '.dsh', 'logs', 'dsh-web-serve.log');
 const COOKIE_ATTRS = '; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax';
@@ -522,6 +533,101 @@ function proxyUpgrade(req, socket, head, port, pathOverride, hostHeader) {
   r.end();
 }
 
+// ---- campus/LAN direct gate ------------------------------------------------
+// The bridge auto-login below mints a valid DSH session for any request that
+// reaches it without a cookie. That is fine on loopback and inside a tailnet,
+// but a campus/LAN listener needs its own access check. The phone opens the
+// pairing URL once; a valid `dsh_direct` query token is exchanged for an
+// HttpOnly cookie and removed from the address via a relative redirect.
+// Everything after the gate goes through the same handlePhoneRequest path, so
+// /__site and /__local are protected too.
+function digest(value) {
+  return crypto.createHash('sha256').update(String(value || ''), 'utf8').digest();
+}
+
+function directTokenMatches(candidate) {
+  if (!DIRECT_TOKEN || typeof candidate !== 'string' || !candidate) return false;
+  try {
+    return crypto.timingSafeEqual(digest(candidate), digest(DIRECT_TOKEN));
+  } catch {
+    return false;
+  }
+}
+
+function readCookie(req, name) {
+  const raw = String(req.headers.cookie || '');
+  for (const part of raw.split(';')) {
+    const i = part.indexOf('=');
+    if (i < 0) continue;
+    if (part.slice(0, i).trim() === name) return part.slice(i + 1).trim();
+  }
+  return '';
+}
+
+function directAuthorized(req) {
+  return directTokenMatches(readCookie(req, DIRECT_COOKIE));
+}
+
+function sameOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    return new URL(origin).host.toLowerCase() === String(req.headers.host || '').toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+function directDenied(res) {
+  if (res.destroyed || res.writableEnded) return;
+  res.writeHead(401, {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+    'referrer-policy': 'no-referrer',
+    'x-content-type-options': 'nosniff',
+  });
+  res.end('<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>需要配对</title>'
+    + '<style>body{font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#111;color:#eee;text-align:center;padding:0 24px}</style>'
+    + '</head><body><div><h2>需要 DSHgo 配对地址</h2>'
+    + '<p>请使用电脑端生成的完整配对地址。在电脑上打开用户目录下 .dsh/phone-remote-direct.txt 可重新查看。</p></div></body></html>');
+}
+
+function handleDirectRequest(req, res) {
+  res.setHeader('referrer-policy', 'no-referrer');
+  res.setHeader('x-content-type-options', 'nosniff');
+  let url;
+  try {
+    url = new URL(req.url, 'http://localhost');
+  } catch {
+    res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('bad request');
+    return;
+  }
+  if (url.searchParams.has('dsh_direct') && (req.method === 'GET' || req.method === 'HEAD')) {
+    const candidate = url.searchParams.get('dsh_direct') || '';
+    if (!directTokenMatches(candidate)) return directDenied(res);
+    url.searchParams.delete('dsh_direct');
+    res.writeHead(303, {
+      'set-cookie': DIRECT_COOKIE + '=' + DIRECT_TOKEN + DIRECT_COOKIE_ATTRS,
+      'location': url.pathname + url.search || '/',
+      'cache-control': 'no-store',
+      'referrer-policy': 'no-referrer',
+    });
+    res.end();
+    return;
+  }
+  if (!directAuthorized(req)) return directDenied(res);
+  return handlePhoneRequest(req, res);
+}
+
+function handleDirectUpgrade(req, socket, head) {
+  if (!directAuthorized(req) || !sameOrigin(req)) {
+    socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+    return;
+  }
+  return handlePhoneUpgrade(req, socket, head);
+}
+
 const handlePhoneRequest = (req, res) => {
     if (transportRoute(req, res)) return;
     if (req.url.startsWith('/__insp')) return forwardInspector(req, res);
@@ -579,6 +685,21 @@ try {
   }
 } catch (e) {
   console.error('tail listener setup:', e.message);
+}
+
+// Campus/LAN direct listener. It is deliberately a separate port from the
+// loopback/tailnet bridge and always requires the pairing token. A missing
+// token never falls back to an unauthenticated listener.
+if (DIRECT_PORT && DIRECT_TOKEN) {
+  const direct = http.createServer(handleDirectRequest).on('upgrade', handleDirectUpgrade);
+  direct.on('error', (e) => console.error('direct listener:', e.message));
+  direct.requestTimeout = 0;
+  direct.keepAliveTimeout = 65000;
+  direct.listen(DIRECT_PORT, DIRECT_BIND, () => {
+    console.log(`dsh phone proxy: direct listener ${DIRECT_BIND}:${DIRECT_PORT} (pairing token required)`);
+  });
+} else if (DIRECT_PORT) {
+  console.error('direct listener skipped: DSH_PHONE_DIRECT_TOKEN is missing');
 }
 
 // Pick the right web root up front (the process may host several).

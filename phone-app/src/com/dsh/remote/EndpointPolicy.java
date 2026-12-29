@@ -11,7 +11,9 @@ public final class EndpointPolicy {
             host=host.toLowerCase(java.util.Locale.ROOT);
             if(host.startsWith("[")&&host.endsWith("]"))host=host.substring(1,host.length()-1);
             if(host.equals("localhost")||host.equals("::1")||host.endsWith(".ts.net"))return true;
-            if(host.startsWith("fd7a:115c:a1e0:"))return true;
+            // Tailnet and private IPv6 ULA (fc00::/7). Bracket stripping above
+            // keeps the host usable as a socket/URL host.
+            if(host.contains(":")&&host.matches("[0-9a-f:.]+")&&(host.startsWith("fc")||host.startsWith("fd")))return true;
             String[] parts=host.split("\\.");if(parts.length!=4)return false;
             int[] ip=new int[4];for(int i=0;i<4;i++){if(!parts[i].matches("[0-9]{1,3}"))return false;ip[i]=Integer.parseInt(parts[i]);if(ip[i]>255)return false;}
             return ip[0]==127||ip[0]==10||(ip[0]==192&&ip[1]==168)||(ip[0]==172&&ip[1]>=16&&ip[1]<=31)||(ip[0]==100&&ip[1]>=64&&ip[1]<=127);

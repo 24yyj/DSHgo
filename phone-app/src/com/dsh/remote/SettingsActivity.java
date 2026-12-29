@@ -85,17 +85,31 @@ public class SettingsActivity extends Activity {
 
         // ================= 连接 =================
         section(content, "连接");
-        tapRow(content, "隧道登录状态", tunnelSummary(), new View.OnClickListener() {
-            @Override public void onClick(View v) { tunnelDialog(); }
+        tapRow(content, "连接方式", connectionSummary(), new View.OnClickListener() {
+            @Override public void onClick(View v) { pickConnectionMode(); }
         });
-        tapRow(content, "目标服务器", targetSummary(), new View.OnClickListener() {
-            @Override public void onClick(View v) { pickTarget(); }
-        });
-        switchRow(content, "自动发现目标", "隧道接通后自动识别远程工作台",
-            Prefs.get(this, Prefs.AUTO_DISCOVER, true), Prefs.AUTO_DISCOVER);
-        tapRow(content, "重新发现目标", "清除已发现的地址并重新扫描", new View.OnClickListener() {
-            @Override public void onClick(View v) { rediscover(); }
-        });
+        if (Prefs.isDirectMode(this)) {
+            tapRow(content, "校园网直连地址", directSummary(), new View.OnClickListener() {
+                @Override public void onClick(View v) { editServer(); }
+            });
+            tapRow(content, "直连说明", "同一校园网/可信局域网使用；无需登录 Tailscale 或授权 VPN", new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    dialog("校园网直连", textBlock(DIRECT_HELP_TEXT)).setPositiveButton("好", null).show();
+                }
+            });
+        } else {
+            tapRow(content, "隧道登录状态", tunnelSummary(), new View.OnClickListener() {
+                @Override public void onClick(View v) { tunnelDialog(); }
+            });
+            tapRow(content, "目标服务器", targetSummary(), new View.OnClickListener() {
+                @Override public void onClick(View v) { pickTarget(); }
+            });
+            switchRow(content, "自动发现目标", "隧道接通后自动识别远程工作台",
+                Prefs.get(this, Prefs.AUTO_DISCOVER, true), Prefs.AUTO_DISCOVER);
+            tapRow(content, "重新发现目标", "清除已发现的地址并重新扫描", new View.OnClickListener() {
+                @Override public void onClick(View v) { rediscover(); }
+            });
+        }
         tapRow(content, "站点管理", sitesSummary(), new View.OnClickListener() {
             @Override public void onClick(View v) { siteManager(); }
         });
@@ -106,7 +120,7 @@ public class SettingsActivity extends Activity {
         });
         switchRow(content, "启动时自动加载", "打开 App 后自动连接并载入工作台",
             Prefs.get(this, Prefs.AUTO_LOAD, true), Prefs.AUTO_LOAD);
-        tapRow(content, "连接诊断", "检测隧道、目标可达性与延迟", new View.OnClickListener() {
+        tapRow(content, "连接诊断", "检测当前连接方式、目标可达性与延迟", new View.OnClickListener() {
             @Override public void onClick(View v) { diagnose(); }
         });
 
@@ -338,16 +352,44 @@ public class SettingsActivity extends Activity {
     // ------------------------------------------------------------- actions
 
     private void editServer() {
+        final boolean direct = Prefs.isDirectMode(this);
         final EditText input = new EditText(this);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        input.setText(Prefs.serverUrl(this));
+        input.setHint(direct ? "http://192.168.1.10:8125/?dsh_direct=…" : "https://你的电脑名.ts.net/");
+        input.setText(direct ? Prefs.directUrl(this) : Prefs.serverUrl(this));
         input.setSelection(input.getText().length());
         LinearLayout wrap = new LinearLayout(this);
         wrap.setPadding(dp(24), dp(8), dp(24), 0);
         wrap.addView(input, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        dialog("服务器地址", wrap)
+        dialog(direct ? "校园网直连地址" : "服务器地址", wrap)
             .setPositiveButton("保存", (d, w) -> {
                 String v = input.getText().toString().trim();
+                if (direct) {
+                    if (v.isEmpty()) {
+                        Prefs.get(this).edit().remove(Prefs.DIRECT_URL).apply();
+                        toast("已清空直连地址");
+                        recreate();
+                        return;
+                    }
+                    if (!v.startsWith("http")) v = "http://" + v;
+                    DirectConfig cfg = DirectConfig.parse(v);
+                    if (cfg == null || !EndpointPolicy.allowsCleartext(v)) {
+                        toast("请粘贴私有网络 http 地址或 https 地址；直连 HTTP 仅支持校园网/局域网");
+                        return;
+                    }
+                    if (!cfg.hasToken() && Prefs.directToken(this).isEmpty()) {
+                        toast("缺少配对令牌：请粘贴电脑端生成的完整配对地址");
+                        return;
+                    }
+                    android.content.SharedPreferences.Editor e = Prefs.get(this).edit()
+                        .putString(Prefs.DIRECT_URL, v)
+                        .putString(Prefs.CONNECTION_MODE, "direct");
+                    if (cfg.hasToken()) e.putString(Prefs.DIRECT_TOKEN, cfg.token);
+                    e.apply();
+                    toast("已保存，返回后生效");
+                    recreate();
+                    return;
+                }
                 if (v.isEmpty()) v = Prefs.DEFAULT_URL;
                 if (!v.startsWith("http")) v = "https://" + v;
                 if(!EndpointPolicy.allowsCleartext(v)){toast("公开服务器请使用 HTTPS，HTTP 仅用于 tailnet 或私有内网");return;}
@@ -395,19 +437,23 @@ public class SettingsActivity extends Activity {
 
     private void diagnose() {
         toast("正在诊断…");
+        final boolean direct = Prefs.isDirectMode(this);
         final String target = Prefs.effectiveUrl(this);
         new Thread(new Runnable() {
             @Override public void run() {
                 final boolean vpn = isVpnUp();
                 long t0 = System.currentTimeMillis();
                 boolean up = false;
-                String detail = "尚未发现目标，请先自动发现或填写服务器地址";
+                String detail = direct
+                    ? "尚未填写校园网直连地址，请先粘贴电脑端生成的配对地址"
+                    : "尚未发现目标，请先自动发现或填写服务器地址";
                 HttpURLConnection c = null;
                 try {
+                    if (target == null || target.trim().isEmpty()) throw new IllegalArgumentException("target empty");
                     if(!EndpointPolicy.allowsCleartext(target))throw new SecurityException("Public HTTP blocked; use HTTPS");
                     java.net.URL url = new URL(target);
                     java.net.InetAddress.getAllByName(url.getHost());
-                    detail = "DNS 已解析，正在检查 HTTPS / 桥接";
+                    detail = direct ? "地址已解析，正在检查校园网直连端口" : "DNS 已解析，正在检查 HTTPS / 桥接";
                     c = (HttpURLConnection) url.openConnection();
                     c.setConnectTimeout(15000);
                     c.setReadTimeout(15000);
@@ -415,34 +461,49 @@ public class SettingsActivity extends Activity {
                     int code = c.getResponseCode();
                     Diagnostics.event(SettingsActivity.this,11,code,System.currentTimeMillis()-t0);
                     up = code >= 200 && code < 400;
-                    detail = "DNS 解析成功；HTTP " + code + (code >= 500 ? "（电脑桥接或工作台未就绪）" : "");
+                    if (direct && (code == 401 || code == 403)) {
+                        detail = "直连门禁拒绝：配对令牌无效或缺失，请粘贴电脑端生成的完整配对地址";
+                    } else {
+                        detail = (direct ? "地址可达；HTTP " : "DNS 解析成功；HTTP ") + code
+                            + (code >= 500 ? "（电脑桥接或工作台未就绪）" : "");
+                    }
                 } catch(SecurityException e){
                     Diagnostics.event(SettingsActivity.this,11,-3,System.currentTimeMillis()-t0);
-                    detail="公开地址需要 HTTPS；HTTP 仅支持显式配置的 tailnet 或内网目标";
+                    detail=direct ? "直连地址需要是私有网络 http 或 https；请粘贴电脑端生成的完整配对地址"
+                        : "公开地址需要 HTTPS；HTTP 仅支持显式配置的 tailnet 或内网目标";
                 } catch (java.net.UnknownHostException e) {
                     Diagnostics.event(SettingsActivity.this,11,-2,System.currentTimeMillis()-t0);
-                    detail = "DNS 解析失败：请重新连接 DSHgo 隧道，确认 MagicDNS 已启用";
+                    detail = direct ? "地址解析失败：请检查电脑 IP/主机名，确认手机与电脑在同一校园网"
+                        : "DNS 解析失败：请重新连接 DSHgo 隧道，确认 MagicDNS 已启用";
                 } catch (javax.net.ssl.SSLException e) {
                     Diagnostics.event(SettingsActivity.this,11,-11,System.currentTimeMillis()-t0);
-                    detail = "TLS 校验或握手失败：请使用电脑的完整 .ts.net 域名，勿替换为 IP";
+                    detail = direct ? "TLS 校验或握手失败：直连默认使用 http://电脑IP:8125；如使用 https 请确保证书可信"
+                        : "TLS 校验或握手失败：请使用电脑的完整 .ts.net 域名，勿替换为 IP";
                 } catch (Exception e) {
                     Diagnostics.event(SettingsActivity.this,11,-1,System.currentTimeMillis()-t0);
-                    if (!target.isEmpty()) detail = "连接失败：" + e.getClass().getSimpleName();
+                    if (target != null && !target.trim().isEmpty()) {
+                        detail = direct ? "连接失败：" + e.getClass().getSimpleName()
+                            + "（检查电脑 DSH、防火墙直连端口与校园网客户端隔离）"
+                            : "连接失败：" + e.getClass().getSimpleName();
+                    }
                 } finally { if (c != null) c.disconnect(); }
                 final String diagnostic = detail;
                 final long ms = System.currentTimeMillis() - t0;
                 final boolean reachable = up;
-                final String ts = tailscaleSummary();
+                final String ts = direct ? "" : tailscaleSummary();
+                final String shownTarget = direct ? directTargetLabel(target) : target;
                 handler.post(new Runnable() {
                     @Override public void run() {
                         String body =
-                            "Tailscale：" + ts + "\n" +
-                            "加密隧道：" + (vpn ? "已连接" : "未连接") + "\n" +
-                            "服务器：" + target + "\n" +
+                            "连接方式：" + (direct ? "校园网直连" : "Tailscale 隧道") + "\n" +
+                            (direct ? "" : "Tailscale：" + ts + "\n" +
+                                "加密隧道：" + (vpn ? "已连接" : "未连接") + "\n") +
+                            "服务器：" + (shownTarget == null || shownTarget.isEmpty() ? "尚未配置" : shownTarget) + "\n" +
                             "目标可达：" + (reachable ? "是（" + ms + " ms）" : "否") + "\n" +
                             diagnostic + "\n\n" +
                             (reachable ? "一切就绪，返回即可使用。"
-                                       : "不可达时请检查：① 电脑 DSH 是否运行且 dsh-phone-remote 插件已启用② DSHgo 内置隧道是否已连接。");
+                                       : direct ? "不可达时请检查：① 电脑 DSH 与 dsh-phone-remote 插件已运行② 手机与电脑在同一校园网且未开启客户端隔离③ Windows 防火墙允许直连端口。"
+                                                : "不可达时请检查：① 电脑 DSH 是否运行且 dsh-phone-remote 插件已启用② DSHgo 内置隧道是否已连接。");
                         dialog("连接诊断", textBlock(body))
                             .setPositiveButton("好", null)
                             .show();
@@ -450,6 +511,12 @@ public class SettingsActivity extends Activity {
                 });
             }
         }).start();
+    }
+
+    private String directTargetLabel(String target) {
+        DirectConfig cfg = DirectConfig.parse(target);
+        if (cfg == null) return target;
+        return (cfg.secure ? "https://" : "http://") + cfg.host + ":" + cfg.port + "/（配对令牌已隐藏）";
     }
 
     private String themeSummary() {
@@ -523,6 +590,50 @@ public class SettingsActivity extends Activity {
             })
             .setNegativeButton("取消", null)
             .show();
+    }
+
+    private String connectionSummary() {
+        return Prefs.isDirectMode(this)
+            ? "校园网直连（同一 Wi-Fi/校园网，不经过 Tailscale）"
+            : "Tailscale 隧道（默认，远程/5G 可用）";
+    }
+
+    private void pickConnectionMode() {
+        final String[] labels = {
+            "Tailscale 隧道（默认，远程/5G 可用）",
+            "校园网直连（同一校园网，免 Tailscale 登录/VPN）"
+        };
+        final String[] values = {"tunnel", "direct"};
+        int checked = Prefs.isDirectMode(this) ? 1 : 0;
+        dialog("连接方式", null)
+            .setSingleChoiceItems(labels, checked, (d, w) -> {
+                d.dismiss();
+                String mode = values[w];
+                if ("direct".equals(mode)) {
+                    Prefs.get(this).edit().putString(Prefs.CONNECTION_MODE, "direct").apply();
+                    if (Prefs.directUrl(this).isEmpty() || Prefs.directToken(this).isEmpty()) {
+                        toast("请粘贴电脑端生成的完整配对地址");
+                        editServer();
+                    } else {
+                        recreate();
+                        toast("已切换为校园网直连，返回后生效");
+                    }
+                } else {
+                    Prefs.get(this).edit().putString(Prefs.CONNECTION_MODE, "tunnel").apply();
+                    recreate();
+                    toast("已切换为 Tailscale 隧道，返回后生效");
+                }
+            })
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    private String directSummary() {
+        String url = Prefs.directUrl(this);
+        if (url.isEmpty()) return "尚未填写配对地址（点按粘贴电脑端生成的完整地址）";
+        DirectConfig cfg = DirectConfig.parse(url);
+        if (cfg == null) return "地址格式无效（需要私有网络 http 或 https 配对地址）";
+        return cfg.host + ":" + cfg.port + (Prefs.directToken(this).isEmpty() ? "（缺少配对令牌）" : "（已配置配对令牌）");
     }
 
     private String targetSummary() {
@@ -742,12 +853,13 @@ public class SettingsActivity extends Activity {
     static final String HELP_TEXT =
         "【这是什么】\n" +
         "把电脑上的 DSH 工作台带到手机：点开 App 就是电脑上正在跑的实时会话，可看可操作。\n" +
-        "隧道内核已内置在本 App 中，无需安装任何其它应用。\n\n" +
+        "默认使用内置 Tailscale 隧道；在同一校园网时也可切到校园网直连，无需登录 Tailscale 或授权 VPN。\n\n" +
         "【首次使用】\n" +
         "1. 电脑：启动 DSH 桌面版，确认 dsh-phone-remote 插件已启用。\n" +
         "2. 手机：打开 DSH App → 点「登录账号」完成 Tailscale 登录（仅此一次）。\n" +
         "3. 系统会弹一次 VPN 授权确认 → 点允许。\n" +
-        "   之后每次打开 App：隧道自动开启、自动发现电脑、自动进入工作台。\n\n" +
+        "   之后每次打开 App：隧道自动开启、自动发现电脑、自动进入工作台。\n" +
+        "4. 若手机和电脑在同一校园网：设置 → 连接方式 → 校园网直连，粘贴电脑端生成的完整配对地址即可，无需登录 Tailscale。\n\n" +
         "【日常使用】\n" +
         "· 顶栏 ≡ 开合侧边栏；⟳ 刷新；⚙ 进入设置。\n" +
         "· 返回键默认把 App 挂后台（会话不断），可在设置里改为退出。\n" +
@@ -755,12 +867,31 @@ public class SettingsActivity extends Activity {
         "【常见问题】\n" +
         "· 一直“等待电脑端”：电脑未开机、DSH 未启动或远程插件未启用。\n" +
         "· 发现不到目标：设置 → 重新发现目标；或手动填地址。\n" +
+        "· 校园网连不上：确认手机与电脑在同一校园网、校园网未开启客户端隔离、Windows 防火墙允许直连端口；也可切回 Tailscale 隧道。\n" +
         "· 换账号：设置 → 隧道登录状态 → 退出登录。\n" +
         "· 其它异常：设置 → 连接诊断，按提示排查。\n\n" +
         "【设置项说明】\n" +
-        "连接：登录状态、目标服务器、自动发现、诊断。\n" +
+        "连接：连接方式（隧道/校园网直连）、登录状态或直连地址、目标服务器、自动发现、诊断。\n" +
         "显示：网页缩放、全屏、常亮、窄屏自动收起侧边栏、桌面版模式。\n" +
         "行为：返回键、外链处理、断线重连。\n" +
         "数据：清缓存、清凭证。\n" +
         "关于：版本、作者 Fa2517、开源说明。";
+
+    static final String DIRECT_HELP_TEXT =
+        "【校园网直连是什么】\n" +
+        "手机和电脑在同一校园网/可信局域网时，可直接连接电脑端 DSHgo 桥接，不登录 Tailscale、不授权 VPN。\n\n" +
+        "【首次配置】\n" +
+        "1. 电脑：安装/更新配套电脑插件并重启 dsh；保持电脑与手机连接同一校园网。\n" +
+        "2. 电脑：打开用户目录下 .dsh\\phone-remote-direct.txt，复制其中一条完整配对地址。\n" +
+        "3. 手机：设置 → 连接方式 → 校园网直连 → 粘贴完整配对地址并保存。\n" +
+        "4. 返回主界面即可直连。无需登录 Tailscale，也无需开启 VPN。\n\n" +
+        "【连不上时】\n" +
+        "· 确认电脑和手机在同一校园网，且校园网未开启客户端隔离（部分校园网禁止设备互访）。\n" +
+        "· Windows 首次启动时允许 Node.js 在专用/校园网络入站；或手动放行直连端口（默认 8125）。\n" +
+        "· 电脑 IP 变化后重新打开配对文件，复制新地址。\n" +
+        "· 设置 → 连接诊断 可检查目标可达性。\n\n" +
+        "【安全提示】\n" +
+        "· 配对令牌等同于工作台访问权，请勿发给他人；如泄露，删除电脑上的 ~/.dsh/phone-remote-direct.json 后重启 dsh 可重新生成。\n" +
+        "· 直连走局域网 HTTP，仅建议在可信校园网使用；离开校园网请切回 Tailscale 隧道。\n" +
+        "· 直连监听有配对令牌门禁，未配对设备无法进入工作台。";
 }

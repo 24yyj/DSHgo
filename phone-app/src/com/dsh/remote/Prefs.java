@@ -19,6 +19,9 @@ public final class Prefs {
     public static final String AUTO_DISCOVER = "auto_discover";
     public static final String DISCOVERED_URL = "discovered_url";
     public static final String TARGET_MODE = "target_mode";
+    public static final String CONNECTION_MODE = "connection_mode"; // tunnel | direct
+    public static final String DIRECT_URL = "direct_url";
+    public static final String DIRECT_TOKEN = "direct_token";
     public static final String THEME = "theme";
     public static final String ORIENTATION = "orientation"; // smart|portrait|landscape|system
     public static final String SITES = "sites_json";        // [{name,url}...] multi-site aggregation
@@ -42,6 +45,31 @@ public final class Prefs {
         return (v == null || v.trim().isEmpty()) ? DEFAULT_URL : v.trim();
     }
 
+    public static boolean isDirectMode(Context c) {
+        return "direct".equals(get(c).getString(CONNECTION_MODE, "tunnel"));
+    }
+
+    public static String directUrl(Context c) {
+        String v = get(c).getString(DIRECT_URL, "");
+        v = v == null ? "" : v.trim();
+        if (!v.isEmpty()) return v;
+        // Compatibility: older versions let users enter a private LAN URL in
+        // the manual target field, but still forced Tailscale. Reuse that
+        // address when direct mode is explicitly selected.
+        String legacy = serverUrl(c);
+        DirectConfig parsed = DirectConfig.parse(legacy);
+        return parsed != null && !parsed.host.toLowerCase(java.util.Locale.ROOT).endsWith(".ts.net")
+            ? legacy : "";
+    }
+
+    public static String directToken(Context c) {
+        String saved = get(c).getString(DIRECT_TOKEN, "");
+        saved = saved == null ? "" : saved.trim();
+        if (!saved.isEmpty()) return saved;
+        DirectConfig parsed = DirectConfig.parse(directUrl(c));
+        return parsed == null ? "" : parsed.token;
+    }
+
     public static int fontPct(Context c) {
         return get(c).getInt(FONT_PCT, 100);
     }
@@ -62,6 +90,7 @@ public final class Prefs {
     /** auto mode: the discovered endpoint wins; manual mode: the stored URL. */
     public static String effectiveUrl(Context c) {
         SharedPreferences p = get(c);
+        if (isDirectMode(c)) return directUrl(c);
         String mode = p.getString(TARGET_MODE, "auto");
         if ("manual".equals(mode)) return serverUrl(c);
         String found = p.getString(DISCOVERED_URL, "");

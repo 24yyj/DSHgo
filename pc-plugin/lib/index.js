@@ -28,12 +28,15 @@
 //   DSH_PHONE_BRIDGE_PORT / DSH_PHONE_CLI_PORT / DSH_PHONE_NO_SERVE
 import { spawn, execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { openSync, closeSync, mkdirSync } from "node:fs";
+import { openSync, closeSync, mkdirSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import path from "node:path";
 import net from "node:net";
 import os from "node:os";
 
-import {resolveDshBin,serveRetryDelay} from "./runtime.js";
+import {
+  resolveDshBin, serveRetryDelay, lanAddresses, loadOrCreateDirectToken, directPairingText,
+} from "./runtime.js";
 
 export const name = "phone-remote";
 
@@ -66,15 +69,39 @@ export function apply(ctx, config = {}) {
     serve: process.env.DSH_PHONE_NO_SERVE ? false : config.serve !== false,
     dshBin: resolveDshBin(config.dshBin),
     tailscaleBin: String(config.tailscaleBin || "tailscale"),
+    direct: process.env.DSH_PHONE_NO_DIRECT ? false : config.direct !== false,
+    directPort: Number(process.env.DSH_PHONE_DIRECT_PORT) || Number(config.directPort) || 8125,
+    directBind: String(process.env.DSH_PHONE_DIRECT_BIND || config.directBind || "0.0.0.0"),
+    directToken: String(process.env.DSH_PHONE_DIRECT_TOKEN || config.directToken || ""),
   };
 
   const pkgDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+  const directInfoPath = path.join(homeDir(), ".dsh", "phone-remote-direct.txt");
   const children = { bridge: null, minter: null };
   let stopped = false;
   let serveDone = false;
   let serveBusy = false;
   let serveFailures=0,nextServeAt=0;
   let watchBusy = false;
+  let directToken = "";
+  let lastDirectInfo = "";
+
+  if (cfg.direct) {
+    directToken = cfg.directToken;
+    if (directToken && !/^[A-Za-z0-9._~-]{16,}$/.test(directToken)) {
+      warn("directToken is too weak or contains unsupported characters; generating a random token instead");
+      directToken = "";
+    }
+    if (!directToken) {
+      try {
+        mkdirSync(path.join(homeDir(), ".dsh"), { recursive: true });
+        directToken = loadOrCreateDirectToken(path.join(homeDir(), ".dsh", "phone-remote-direct.json"));
+      } catch (e) {
+        directToken = randomBytes(32).toString("base64url");
+        warn(`direct token file unavailable, using a temporary token: ${e && e.message}`);
+      }
+    }
+  }
 
   // ---- ports ----------------------------------------------------------
 
@@ -112,20 +139,31 @@ export function apply(ctx, config = {}) {
       // probe across the process's listeners — it may host several roots).
       const fd = openSync(logFile("dsh-phone-remote.log"), "a"); // sync fd: spawn needs it now
       // hand the resolved ports to the bridge through its env knobs
+      const bridgeEnv = {
+        ...process.env,
+        DSH_PHONE_PORT: String(cfg.bridgePort),
+        DSH_PHONE_CLI_PORT: String(cfg.cliPort),
+        ...(process.env.DSH_PHONE_CLI_LOG ? { DSH_PHONE_CLI_LOG: process.env.DSH_PHONE_CLI_LOG } : {}),
+      };
+      if (cfg.direct && directToken) {
+        bridgeEnv.DSH_PHONE_DIRECT_PORT = String(cfg.directPort);
+        bridgeEnv.DSH_PHONE_DIRECT_BIND = cfg.directBind;
+        bridgeEnv.DSH_PHONE_DIRECT_TOKEN = directToken;
+      } else {
+        delete bridgeEnv.DSH_PHONE_DIRECT_PORT;
+        delete bridgeEnv.DSH_PHONE_DIRECT_BIND;
+        delete bridgeEnv.DSH_PHONE_DIRECT_TOKEN;
+      }
       const child = spawn(process.execPath, [script], {
         stdio: ["ignore", fd, fd],
         windowsHide: true,
-        env: {
-          ...process.env,
-          DSH_PHONE_PORT: String(cfg.bridgePort),
-          DSH_PHONE_CLI_PORT: String(cfg.cliPort),
-          ...(process.env.DSH_PHONE_CLI_LOG ? { DSH_PHONE_CLI_LOG: process.env.DSH_PHONE_CLI_LOG } : {}),
-        },
+        env: bridgeEnv,
       });
       closeSync(fd);
       track("bridge", child, `bridge :${cfg.bridgePort}`);
       info("bridge started (app port auto-detected)");
       if (cfg.serve && !serveDone) publishServe();
+      refreshDirectInfo();
     } catch (e) {
       warn(`bridge spawn failed (will retry): ${e && e.message}`);
     }
@@ -177,6 +215,23 @@ export function apply(ctx, config = {}) {
     })();
   }
 
+  function refreshDirectInfo() {
+    if (!cfg.direct || !directToken) return;
+    try {
+      const text = directPairingText({
+        addresses: lanAddresses(),
+        port: cfg.directPort,
+        token: directToken,
+      });
+      if (text === lastDirectInfo) return;
+      mkdirSync(path.dirname(directInfoPath), { recursive: true });
+      writeFileSync(directInfoPath, text, { encoding: "utf8", mode: 0o600 });
+      lastDirectInfo = text;
+    } catch (e) {
+      warn(`direct pairing file update failed: ${e && e.message}`);
+    }
+  }
+
   // ---- watchdog -------------------------------------------------------
 
   async function watch() {
@@ -186,6 +241,7 @@ export function apply(ctx, config = {}) {
       if (!alive("bridge") && !(await portBusy(cfg.bridgePort))) await spawnBridge();
       if (cfg.minter && !alive("minter") && !(await portBusy(cfg.cliPort))) await spawnMinter();
       if (cfg.serve && !serveDone && alive("bridge")) publishServe();
+      refreshDirectInfo();
     } catch (e) {
       warn(`watch error: ${e && e.message}`);
     } finally {
@@ -213,7 +269,11 @@ export function apply(ctx, config = {}) {
   }
 
   try {
-    info(`ready (bridge :${cfg.bridgePort}, cli :${cfg.cliPort}, serve ${cfg.serve ? "on" : "off"})`);
+    info(`ready (bridge :${cfg.bridgePort}, cli :${cfg.cliPort}, serve ${cfg.serve ? "on" : "off"}${cfg.direct && directToken ? `, direct :${cfg.directPort}` : ""})`);
+    if (cfg.direct && directToken) {
+      refreshDirectInfo();
+      info(`direct pairing file: ${directInfoPath}`);
+    }
     void watch();
     const timer = setInterval(() => void watch(), 30000);
     if (timer.unref) timer.unref();

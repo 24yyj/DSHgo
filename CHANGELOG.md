@@ -1,5 +1,18 @@
 # 更新日志
 
+## V1.4 — 2026-12-29
+
+- 新增**校园网/局域网直连模式**：手机端设置 → 连接方式 → 校园网直连，粘贴电脑端生成的完整配对地址后，完全跳过 Tailscale 引擎、账号登录、VPN 授权与 tailnet 自动发现，直接加载电脑工作台。
+- 电脑端新增独立直连监听（默认端口 `8125`），与回环/tailnet 监听分离；所有直连请求（含 `/__site`、`/__local` 与 WebSocket）先验证随机配对令牌，再换取 `HttpOnly; SameSite=Lax` Cookie，未配对设备无法触发桥接自动登录。
+- 电脑端将配对地址写入 `%USERPROFILE%\.dsh\phone-remote-direct.txt`（macOS/Linux 为 `~/.dsh/phone-remote-direct.txt`），令牌保存在 `phone-remote-direct.json`，重启保持稳定；接口地址变化时自动刷新配对文件。
+- 手机端新增 `DirectConfig`：直连 HTTP 仍限定回环/私有局域网（含 IPv4 私有段、CGNAT 与 IPv6 ULA），公网 HTTP 继续拒绝；HTTPS 保留系统证书校验。
+- 手机端本机 inspector/文件通道转发器支持直连 HTTP，并在转发请求中附带直连 Cookie；Tailscale 模式继续使用 443 + SNI + HTTPS 校验。
+- 设置页新增「连接方式」「校园网直连地址」「直连说明」，连接诊断会区分直连/隧道，并隐藏配对令牌；直连门禁拒绝（401/403）时直接提示重新粘贴配对地址，不进入无效重连循环。
+- 电脑插件新增 `direct`（默认开启）、`directPort`（默认 8125）、`directBind`（默认 0.0.0.0）、`directToken` 配置；可用 `DSH_PHONE_NO_DIRECT=1` 关闭直连监听。
+- 测试补充：直连令牌门禁、配对重定向、WebSocket Cookie/同源校验、配对文件生成、`DirectConfig` 地址与令牌边界；现有回归继续通过。真机校园网/防火墙/客户端隔离环境仍待实测。
+- 已用 Go 1.27.5 + Android NDK 23.1.7779620 从 `tailscale-android-main` 生成 `libtailscale.aar`，适配最新 `libtailscale` 的 `onAndroidNetworkChanged` 回调，并成功构建 `DSHgo-v1.4.apk`（arm64-v8a + armeabi-v7a，自签名）。
+- 修复桌面工作台端口发现：`find-app-port.ps1` 不再只取第一个 `desktop-host` 进程（通常正好是 8090 的 minter），改为收集所有 `desktop-host` 与 CLI `dsh web` 进程的监听端口，再由桥接 Cookie 探测选中真实工作台；解决手机已连上桥接但一直停在“正在等待电脑上的 DSH 桌面 App”的问题。
+
 ## V1.3 — 2026-10-30
 
 - 修复复杂网络中后台网络回调触发健康连接重连的问题；实际承载网络与 DNS 未变时不重复配置隧道。

@@ -63,6 +63,7 @@ public class MainActivity extends Activity {
     private static final int ST_CONNECTING = 4;
     private static final int ST_READY = 5;
     private static final int ST_ERROR = 6;
+    private static final int ST_NEED_DIRECT = 7;
 
     private int BG, BAR, TEXT, DIM, ACCENT;
 
@@ -95,6 +96,8 @@ public class MainActivity extends Activity {
     private boolean connectionCheckBusy;
     private int pageGeneration;
     private String lastConnectionState = "";
+    private boolean lastDirectMode;
+    private boolean directAuthFailed;
 
     private boolean canReconnect() {
         return !pageLoadFailed || (Prefs.get(this, Prefs.AUTO_RECONNECT, true)
@@ -107,8 +110,22 @@ public class MainActivity extends Activity {
         pageLoadFailed = false;
         pageLoading = false;
         pageEverLoaded = false;
+        directAuthFailed = false;
         if (web != null) web.stopLoading();
         poll();
+    }
+
+    /** Keep the phone-side inspector/file forwarder on the same transport as the page. */
+    private void startForwarderFor(String url) {
+        if (url == null || url.isEmpty()) return;
+        if (Prefs.isDirectMode(this)) {
+            DirectConfig cfg = DirectConfig.parse(url);
+            if (cfg == null) return;
+            String token = cfg.hasToken() ? cfg.token : Prefs.directToken(this);
+            LocalForwarder.start(cfg.host, cfg.port, cfg.secure, token);
+        } else {
+            LocalForwarder.start(Prefs.hostOf(url));
+        }
     }
 
     private void schedulePoll() {
@@ -141,8 +158,9 @@ public class MainActivity extends Activity {
         getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(BG));
         ThemePalette.applySystemBars(getWindow(), BG, BAR);
         currentUrl = Prefs.effectiveUrl(this);
-        Tunnel.get(this).ensureEngine();
-        LocalForwarder.start(Prefs.hostOf(currentUrl)); // loopback services ready as early as possible
+        lastDirectMode = Prefs.isDirectMode(this);
+        if (!lastDirectMode) Tunnel.get(this).ensureEngine();
+        startForwarderFor(currentUrl); // loopback services ready as early as possible
         registerNetworkWatch();
         final boolean instant = savedInstanceState != null; // recreate() after theme change
         // warm-up: mount the web surface immediately; the splash floats above it
@@ -418,6 +436,10 @@ public class MainActivity extends Activity {
             requestVpn();
             return;
         }
+        if (state == ST_NEED_DIRECT) {
+            startActivity(new Intent(MainActivity.this, SettingsActivity.class));
+            return;
+        }
         requestReconnect();
     }
 
@@ -685,11 +707,13 @@ public class MainActivity extends Activity {
                 }, 3000);
             }
         } else {
-            subtitleView.setText("隧道连接中");
-            if (bootView != null) bootView.setStatus("正在建立加密隧道…");
+            boolean direct = Prefs.isDirectMode(this);
+            subtitleView.setText(direct ? "校园网直连中" : "隧道连接中");
+            if (bootView != null) bootView.setStatus(direct ? "正在连接校园网工作台…" : "正在建立加密隧道…");
             currentUrl = Prefs.effectiveUrl(this);
             zcodeLoadStarted = false;
-            serviceStartRequested = false; // re-arm the tunnel
+            if (!direct) serviceStartRequested = false; // re-arm the tunnel
+            directAuthFailed = false;
             schedulePoll();
         }
         schedulePoll();
@@ -943,7 +967,8 @@ public class MainActivity extends Activity {
                             if (pageLoadFailed || "true".equals(errorDocument)) {
                                 pageLoadFailed = true;
                                 pageEverLoaded = false;
-                                setState(ST_ERROR);
+                                setState(directAuthFailed && Prefs.isDirectMode(MainActivity.this)
+                                    ? ST_NEED_DIRECT : ST_ERROR);
                                 return;
                             }
                             pageEverLoaded = true;
@@ -972,6 +997,15 @@ public class MainActivity extends Activity {
                 String path=req.getUrl().getPath();
                 int category=path!=null&&path.startsWith("/plugins/")?1:path!=null&&path.startsWith("/assets/")?2:0;
                 if(category!=0||req.isForMainFrame())Diagnostics.event(MainActivity.this,18,response.getStatusCode(),category);
+                if (!isLogin && !destroyed && req.isForMainFrame() && Prefs.isDirectMode(MainActivity.this)
+                    && (response.getStatusCode() == 401 || response.getStatusCode() == 403)) {
+                    directAuthFailed = true;
+                    pageLoadFailed = true;
+                    pageEverLoaded = false;
+                    pageLoading = false;
+                    setState(ST_NEED_DIRECT);
+                    return;
+                }
                 if (!isLogin && !destroyed && req.isForMainFrame() && response.getStatusCode() >= 500) {
                     pageLoadFailed = true;
                     pageEverLoaded = false;
@@ -1190,6 +1224,11 @@ public class MainActivity extends Activity {
             }
             return;
         }
+        // Campus/LAN direct mode: never touch the Tailscale engine or VPN.
+        if (Prefs.isDirectMode(this)) {
+            pollDirect();
+            return;
+        }
         final Tunnel tunnel = Tunnel.get(this);
 
         // login page open: wait until the engine reports a logged-in profile
@@ -1276,7 +1315,7 @@ public class MainActivity extends Activity {
 
         // tunnel is up: local services (inspector/file channel) get a loopback
         // forwarder so the page's ws://127.0.0.1:9230 works unchanged
-        LocalForwarder.start(Prefs.hostOf(Prefs.effectiveUrl(this)));
+        startForwarderFor(Prefs.effectiveUrl(this));
 
         // tunnel is up: make sure we know the workbench endpoint
         if (Prefs.get(this, Prefs.AUTO_DISCOVER, true)
@@ -1321,65 +1360,7 @@ public class MainActivity extends Activity {
 
         currentUrl = Prefs.effectiveUrl(this);
         if (pageEverLoaded && !pageLoading) {
-            // A temporary tunnel state must not make a loaded workbench fall
-            // through into loadUrl(), losing its draft and live session.
-            if (connectionCheckBusy) return;
-            connectionCheckBusy = true;
-            final int generation = pageGeneration;
-            final boolean autoReconnect = Prefs.get(this, Prefs.AUTO_RECONNECT, true);
-            String recovery = "";
-            if (networkRecoveryPending) {
-                networkRecoveryPending = false;
-                web.setNetworkAvailable(true);
-                recovery = "window.__dshNetworkChanged&&window.__dshNetworkChanged();";
-            }
-            web.evaluateJavascript(recovery + "window.__dshConnectionState?window.__dshConnectionState("
-                + autoReconnect + "):'weak'", new android.webkit.ValueCallback<String>() {
-                @Override public void onReceiveValue(String v) {
-                    if (generation != pageGeneration) return;
-                    connectionCheckBusy = false;
-                    if (subtitleView == null || destroyed || !resumed) return;
-                    String s = String.valueOf(v).replace("\"", "").trim();
-                    if ("loading".equals(s) && System.currentTimeMillis() - loadStart > 180000) {
-                        pageLoadFailed = true;
-                        pageEverLoaded = false;
-                        pageLoading = false;
-                        setState(ST_ERROR);
-                        return;
-                    }
-                    if (!s.equals(lastConnectionState)) {
-                        Diagnostics.event(MainActivity.this,3,"ok".equals(s)?1:"bad".equals(s)?2:"reconnecting".equals(s)?3:"loading".equals(s)?4:"auth".equals(s)?6:"limited".equals(s)?7:"server".equals(s)?8:5,0);
-                        lastConnectionState = s;
-                    }
-                    state = ST_READY;
-                    overlay.setVisibility(View.GONE);
-                    if ("bad".equals(s)) {
-                        subtitleView.setText(autoReconnect ? "连接异常 · 自动重连中" : "连接异常");
-                        setDot(0xFFFF5C5C);
-                    } else if("auth".equals(s)||"server".equals(s)||"limited".equals(s)){
-                        subtitleView.setText("auth".equals(s)?"登录已失效，请重新授权":"limited".equals(s)?"请求受限，请稍后重试":"电脑工作台服务异常");
-                        setDot(0xFFF5C542);
-                    } else if (!"ok".equals(s)) {
-                        subtitleView.setText("reconnecting".equals(s) ? "正在恢复连接…" : "正在检查连接…");
-                        setDot(0xFFF5C542);
-                    } else {
-                        subtitleView.setText("已连接");
-                        setDot(0xFF3DDC84);
-                    }
-                }
-            });
-            // orientation intelligence: rotate when desktop-designed UI appears
-            if ("smart".equals(orientationMode())) {
-                web.evaluateJavascript("window.__dshDesktopWide?1:0", new android.webkit.ValueCallback<String>() {
-                    @Override public void onReceiveValue(String v) {
-                        boolean wide = "1".equals(String.valueOf(v).trim());
-                        if (wide != wideDialog) {
-                            wideDialog = wide;
-                            applyOrientationFor(wide);
-                        }
-                    }
-                });
-            }
+            checkLoadedConnection();
             return;
         }
         if (pageLoading) {
@@ -1408,6 +1389,111 @@ public class MainActivity extends Activity {
         actionBtn.setVisibility(View.GONE);
         setDot(0xFFF5C542);
         web.loadUrl(currentUrl);
+    }
+
+    /** Campus/LAN direct mode: no Tailscale account, no VPN, no peer discovery. */
+    private void pollDirect() {
+        String url = Prefs.effectiveUrl(this);
+        DirectConfig cfg = DirectConfig.parse(url);
+        if (cfg == null || (!cfg.hasToken() && Prefs.directToken(this).isEmpty())) {
+            setState(ST_NEED_DIRECT);
+            return;
+        }
+        if (directAuthFailed) {
+            setState(ST_NEED_DIRECT);
+            return;
+        }
+        currentUrl = url;
+        startForwarderFor(url);
+        if (pageEverLoaded && !pageLoading) {
+            checkLoadedConnection();
+            return;
+        }
+        if (pageLoading) {
+            if (!pageEverLoaded && System.currentTimeMillis() - loadStart > 180000) {
+                web.stopLoading();
+                pageLoading = false;
+                pageLoadFailed = true;
+                pageEverLoaded = false;
+                setState(ST_ERROR);
+            }
+            return;
+        }
+        if (!canReconnect()) return;
+        pageLoading = true;
+        pageLoadFailed = false;
+        directAuthFailed = false;
+        loadStart = System.currentTimeMillis();
+        statusTitle.setText("正在连接校园网工作台");
+        statusSub.setText("正在载入 " + cfg.host + " …");
+        subtitleView.setText("直连中…");
+        overlay.setVisibility(View.VISIBLE);
+        actionBtn.setVisibility(View.GONE);
+        setDot(0xFFF5C542);
+        web.loadUrl(currentUrl);
+    }
+
+    /** Check a loaded workbench without tearing down its live session. */
+    private void checkLoadedConnection() {
+        // A temporary tunnel state must not make a loaded workbench fall
+        // through into loadUrl(), losing its draft and live session.
+        if (connectionCheckBusy) return;
+        connectionCheckBusy = true;
+        final int generation = pageGeneration;
+        final boolean autoReconnect = Prefs.get(this, Prefs.AUTO_RECONNECT, true);
+        String recovery = "";
+        if (networkRecoveryPending) {
+            networkRecoveryPending = false;
+            web.setNetworkAvailable(true);
+            recovery = "window.__dshNetworkChanged&&window.__dshNetworkChanged();";
+        }
+        web.evaluateJavascript(recovery + "window.__dshConnectionState?window.__dshConnectionState("
+            + autoReconnect + "):'weak'", new android.webkit.ValueCallback<String>() {
+            @Override public void onReceiveValue(String v) {
+                if (generation != pageGeneration) return;
+                connectionCheckBusy = false;
+                if (subtitleView == null || destroyed || !resumed) return;
+                String s = String.valueOf(v).replace("\"", "").trim();
+                if ("loading".equals(s) && System.currentTimeMillis() - loadStart > 180000) {
+                    pageLoadFailed = true;
+                    pageEverLoaded = false;
+                    pageLoading = false;
+                    setState(ST_ERROR);
+                    return;
+                }
+                if (!s.equals(lastConnectionState)) {
+                    Diagnostics.event(MainActivity.this,3,"ok".equals(s)?1:"bad".equals(s)?2:"reconnecting".equals(s)?3:"loading".equals(s)?4:"auth".equals(s)?6:"limited".equals(s)?7:"server".equals(s)?8:5,0);
+                    lastConnectionState = s;
+                }
+                state = ST_READY;
+                overlay.setVisibility(View.GONE);
+                if ("bad".equals(s)) {
+                    subtitleView.setText(autoReconnect ? "连接异常 · 自动重连中" : "连接异常");
+                    setDot(0xFFFF5C5C);
+                } else if("auth".equals(s)||"server".equals(s)||"limited".equals(s)){
+                    subtitleView.setText("auth".equals(s)?"登录已失效，请重新授权":"limited".equals(s)?"请求受限，请稍后重试":"电脑工作台服务异常");
+                    setDot(0xFFF5C542);
+                } else if (!"ok".equals(s)) {
+                    subtitleView.setText("reconnecting".equals(s) ? "正在恢复连接…" : "正在检查连接…");
+                    setDot(0xFFF5C542);
+                } else {
+                    subtitleView.setText("已连接");
+                    setDot(0xFF3DDC84);
+                }
+            }
+        });
+        // orientation intelligence: rotate when desktop-designed UI appears
+        if ("smart".equals(orientationMode())) {
+            web.evaluateJavascript("window.__dshDesktopWide?1:0", new android.webkit.ValueCallback<String>() {
+                @Override public void onReceiveValue(String v) {
+                    boolean wide = "1".equals(String.valueOf(v).trim());
+                    if (wide != wideDialog) {
+                        wideDialog = wide;
+                        applyOrientationFor(wide);
+                    }
+                }
+            });
+        }
     }
 
     private boolean probe() {
@@ -1447,6 +1533,7 @@ public class MainActivity extends Activity {
                 : st == ST_NEED_VPN ? "正在开启加密隧道…"
                 : st == ST_TUNNEL ? "正在建立加密隧道…"
                 : st == ST_DISCOVER ? "正在发现远程工作台…"
+                : st == ST_NEED_DIRECT ? "请配置校园网直连…"
                 : st == ST_READY ? "已连接"
                 : st == ST_ERROR ? "连接中断，自动重连中…"
                 : "正在载入 DSH…");
@@ -1465,6 +1552,17 @@ public class MainActivity extends Activity {
             subtitleView.setText("待登录");
             actionBtn.setVisibility(View.VISIBLE);
             actionBtn.setText("登录账号");
+            setDot(0xFFF5C542);
+        } else if (st == ST_NEED_DIRECT) {
+            revealBootAfterAnim();
+            overlay.setVisibility(View.VISIBLE);
+            statusTitle.setText("校园网直连");
+            statusSub.setText(directAuthFailed
+                ? "配对令牌无效或已失效，请重新粘贴电脑端生成的完整配对地址"
+                : "请先在设置中填写电脑端生成的完整配对地址");
+            subtitleView.setText("待配置直连");
+            actionBtn.setVisibility(View.VISIBLE);
+            actionBtn.setText("去设置");
             setDot(0xFFF5C542);
         } else if (st == ST_NEED_VPN) {
             revealBootAfterAnim();
@@ -1636,11 +1734,35 @@ public class MainActivity extends Activity {
                 + "window.__dshSetAutoSidebar&&window.__dshSetAutoSidebar("
                 + Prefs.get(this, Prefs.AUTO_SIDEBAR, true) + ")", null);
         }
+        boolean direct = Prefs.isDirectMode(this);
+        if (direct != lastDirectMode) {
+            lastDirectMode = direct;
+            pageEverLoaded = false;
+            pageLoading = false;
+            pageLoadFailed = false;
+            directAuthFailed = false;
+            discoveryRunning = false;
+            connectionCheckBusy = false;
+            reconnectAttempts = 0;
+            reconnectAt = 0;
+            if (direct) {
+                stopTunnel();
+            } else {
+                LocalForwarder.stop();
+                serviceStartRequested = false;
+                Tunnel.get(this).ensureEngine();
+            }
+            currentUrl = Prefs.effectiveUrl(this);
+            if (web != null) web.stopLoading();
+            schedulePoll();
+        }
         String url = Prefs.effectiveUrl(this);
-        if (mainRoot != null && "dsh".equals(appMode) && !url.equals(currentUrl) && pageEverLoaded) {
+        if (mainRoot != null && "dsh".equals(appMode) && !url.equals(currentUrl)) {
             currentUrl = url;
             pageLoadFailed = false;
-            web.loadUrl(currentUrl);
+            directAuthFailed = false;
+            startForwarderFor(url);
+            if (pageEverLoaded) web.loadUrl(currentUrl);
         }
         schedulePoll();
     }
